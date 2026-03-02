@@ -1,0 +1,13 @@
+{
+    "name": "Binance",
+    "description": "Accept payments via Binance Pay (BTC, BNB, USDT, ETH) for our hosting services.",
+    "uuid": "binance",
+    "version": "1.0",
+    "author": {
+        "name": "Sulivan MICHEL",
+        "email": "sulivan.michel@switchcompagnie.eu"
+    },
+    "providers": [
+        "App\\Addons\\Binance\\BinanceServiceProvider"
+    ]
+}
