@@ -13,6 +13,7 @@ class BinanceServiceProvider extends BaseAddonServiceProvider
 
     public function register()
     {
+        $this->mergeConfigFrom($this->addonPath('config/binance.php'), 'binance');
         $this->app->make(PaymentTypeService::class)->add(BinanceType::UUID, BinanceType::class);
     }
 

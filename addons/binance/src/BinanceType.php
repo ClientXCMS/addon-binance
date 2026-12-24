@@ -8,66 +8,45 @@ use App\DTO\Core\Gateway\GatewayUriDTO;
 use App\Helpers\EnvEditor;
 use App\Models\Billing\Gateway;
 use App\Models\Billing\Invoice;
-use GuzzleHttp\Client;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Str;
 
 class BinanceType extends AbstractGatewayType implements GatewayTypeInterface
 {
     const UUID = 'binance';
+    private const API_URL = 'https://bpay.binanceapi.com/binancepay/openapi/v2';
+    private const REFERENCE_LENGTH = 32;
     protected string $name = 'Binance';
     protected string $uuid = self::UUID;
     protected string $icon = 'bi bi-wallet2';
 
     public function createPayment(Invoice $invoice, Gateway $gateway, Request $request, GatewayUriDTO $dto)
     {
-        $transactionId = "ctx-" . Str::uuid();
-
-        $client = new Client();
-        $apiKey = env('BINANCE_API_KEY');
-        $secretKey = env('BINANCE_SECRET_KEY');
-        $nonce = Str::random(32);
-        $timestamp = round(microtime(true) * 1000);
-
-        $payload = [
-            'env' => [
-                'terminalType' => 'WEB'
-            ],
-            'merchantTradeNo' => $transactionId,
-            'orderAmount' => (float) $invoice->total,
-            'currency' => $invoice->currency,
-            'goods' => [
-                'goodsType' => '01',
-                'goodsCategory' => 'D000',
-                'referenceGoodsId' => (string) $invoice->id,
-                'goodsName' => 'Invoice #' . $invoice->id,
-                'goodsDetail' => 'Payment for invoice #' . $invoice->id
-            ],
-            'returnUrl' => $dto->returnUri,
-            'cancelUrl' => $dto->cancelUri
-        ];
-
-        $jsonPayload = json_encode($payload);
-        $signature = strtoupper(hash_hmac('sha512', "$timestamp\n$nonce\n$jsonPayload\n", $secretKey));
-
-        $headers = [
-            'Content-Type' => 'application/json',
-            'BinancePay-Timestamp' => $timestamp,
-            'BinancePay-Nonce' => $nonce,
-            'BinancePay-Certificate-SN' => $apiKey,
-            'BinancePay-Signature' => $signature
-        ];
+        $prefix = $this->referencePrefix($invoice);
+        $reference = $prefix . Str::random(self::REFERENCE_LENGTH - strlen($prefix));
 
         try {
-            $response = $client->post('https://bpay.binanceapi.com/binancepay/openapi/v2/order', [
-                'headers' => $headers,
-                'body' => $jsonPayload
+            $body = $this->send('/order', [
+                'env' => [
+                    'terminalType' => 'WEB'
+                ],
+                'merchantTradeNo' => $reference,
+                'orderAmount' => (float) $this->expectedAmount($invoice),
+                'currency' => $invoice->currency,
+                'goods' => [
+                    'goodsType' => '01',
+                    'goodsCategory' => 'D000',
+                    'referenceGoodsId' => (string) $invoice->id,
+                    'goodsName' => 'Invoice #' . $invoice->id,
+                    'goodsDetail' => 'Payment for invoice #' . $invoice->id
+                ],
+                'returnUrl' => $dto->returnUri,
+                'cancelUrl' => $dto->cancelUri
             ]);
 
-            $body = json_decode($response->getBody(), true);
-
             if (($body['status'] ?? 'FAIL') === 'SUCCESS') {
-                session(['binance_txn_' . $invoice->id => $transactionId]);
+                $invoice->update(['external_id' => $reference]);
                 return redirect($body['data']['checkoutUrl']);
             }
         } catch (\Exception $e) {
@@ -84,51 +63,19 @@ class BinanceType extends AbstractGatewayType implements GatewayTypeInterface
 
     public function processPayment(Invoice $invoice, Gateway $gateway, Request $request, GatewayUriDTO $dto)
     {
-        $transactionId = session('binance_txn_' . $invoice->id);
-
-        if (!$transactionId) {
-            return redirect()->route('front.invoices.show', $invoice->id)->with('error', 'Transaction ID missing.');
+        if (!$invoice->canPay()) {
+            return redirect()->route('front.invoices.show', $invoice);
         }
 
-        $client = new Client();
-        $apiKey = env('BINANCE_API_KEY');
-        $secretKey = env('BINANCE_SECRET_KEY');
-        $nonce = Str::random(32);
-        $timestamp = round(microtime(true) * 1000);
+        if (!$this->hasMatchingPaidOrder($invoice)) {
+            \Log::warning('Binance Pay order does not settle the invoice', ['invoice_id' => $invoice->id]);
 
-        // Query Order
-        $payload = [
-            'merchantTradeNo' => $transactionId
-        ];
-
-        $jsonPayload = json_encode($payload);
-        $signature = strtoupper(hash_hmac('sha512', "$timestamp\n$nonce\n$jsonPayload\n", $secretKey));
-
-        $headers = [
-            'Content-Type' => 'application/json',
-            'BinancePay-Timestamp' => $timestamp,
-            'BinancePay-Nonce' => $nonce,
-            'BinancePay-Certificate-SN' => $apiKey,
-            'BinancePay-Signature' => $signature
-        ];
-
-        try {
-            $response = $client->post('https://bpay.binanceapi.com/binancepay/openapi/v2/order/query', [
-                'headers' => $headers,
-                'body' => $jsonPayload
-            ]);
-
-            $body = json_decode($response->getBody(), true);
-
-            if (($body['status'] ?? 'FAIL') === 'SUCCESS' && ($body['data']['status'] ?? '') === 'PAID') {
-                $invoice->complete();
-                return redirect()->route('front.invoices.show', $invoice->id)->with('success', 'Payment successful.');
-            }
-        } catch (\Exception $e) {
-            \Log::error('Binance Pay Query Error: ' . $e->getMessage());
+            return redirect()->route('front.invoices.show', $invoice)->with('error', __('store.checkout.wrong_payment'));
         }
 
-        return redirect()->route('front.invoices.show', $invoice->id)->with('error', 'Payment verification failed.');
+        $invoice->complete();
+
+        return redirect()->route('front.invoices.show', $invoice)->with('success', __('store.checkout.success'));
     }
 
     public function configForm(array $context = [])
@@ -150,5 +97,61 @@ class BinanceType extends AbstractGatewayType implements GatewayTypeInterface
             'api_key' => ['required', 'string'],
             'secret_key' => ['required', 'string'],
         ];
+    }
+
+    private function hasMatchingPaidOrder(Invoice $invoice): bool
+    {
+        $reference = (string) $invoice->external_id;
+        if (!str_starts_with($reference, $this->referencePrefix($invoice))) {
+            return false;
+        }
+
+        try {
+            $body = $this->send('/order/query', ['merchantTradeNo' => $reference]);
+        } catch (\Exception $e) {
+            \Log::error('Binance Pay Query Error: ' . $e->getMessage());
+
+            return false;
+        }
+        $order = $body['data'] ?? [];
+
+        return ($body['status'] ?? '') === 'SUCCESS'
+            && ($order['status'] ?? '') === 'PAID'
+            && ($order['merchantTradeNo'] ?? '') === $reference
+            && strcasecmp((string) ($order['currency'] ?? ''), (string) $invoice->currency) === 0
+            && $this->normalizeAmount((string) ($order['orderAmount'] ?? '')) === $this->normalizeAmount($this->expectedAmount($invoice));
+    }
+
+    private function referencePrefix(Invoice $invoice): string
+    {
+        return 'ctx' . $invoice->id . 'x';
+    }
+
+    private function expectedAmount(Invoice $invoice): string
+    {
+        return number_format((float) $invoice->total, 2, '.', '');
+    }
+
+    private function normalizeAmount(string $amount): ?string
+    {
+        if (!preg_match('/^\d+(\.\d+)?$/D', $amount)) {
+            return null;
+        }
+
+        return str_contains($amount, '.') ? rtrim(rtrim($amount, '0'), '.') : $amount;
+    }
+
+    private function send(string $path, array $payload): array
+    {
+        $body = json_encode($payload);
+        $nonce = Str::random(32);
+        $timestamp = now()->getTimestampMs();
+
+        return Http::withHeaders([
+            'BinancePay-Timestamp' => $timestamp,
+            'BinancePay-Nonce' => $nonce,
+            'BinancePay-Certificate-SN' => (string) config('binance.api_key'),
+            'BinancePay-Signature' => strtoupper(hash_hmac('sha512', "$timestamp\n$nonce\n$body\n", (string) config('binance.secret_key'))),
+        ])->timeout(15)->withBody($body, 'application/json')->post(self::API_URL . $path)->throw()->json() ?? [];
     }
 }
