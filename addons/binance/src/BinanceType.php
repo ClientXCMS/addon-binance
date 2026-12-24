@@ -18,12 +18,23 @@ class BinanceType extends AbstractGatewayType implements GatewayTypeInterface
     const UUID = 'binance';
     private const API_URL = 'https://bpay.binanceapi.com/binancepay/openapi/v2';
     private const REFERENCE_LENGTH = 32;
+    // Order currencies listed by Create Order v2, which refuses fiat ones.
+    private const CURRENCIES = ['BUSD', 'USDT', 'MBOX'];
     protected string $name = 'Binance';
     protected string $uuid = self::UUID;
     protected string $icon = 'bi bi-wallet2';
 
+    public static function acceptsCurrency(?string $currency): bool
+    {
+        return in_array(strtoupper((string) $currency), self::CURRENCIES, true);
+    }
+
     public function createPayment(Invoice $invoice, Gateway $gateway, Request $request, GatewayUriDTO $dto)
     {
+        if (!self::acceptsCurrency($invoice->currency)) {
+            return $this->backToInvoice($invoice, __('binance::lang.currency_not_supported', ['currency' => $invoice->currency]));
+        }
+
         $prefix = $this->referencePrefix($invoice);
         $reference = $prefix . Str::random(self::REFERENCE_LENGTH - strlen($prefix));
 
@@ -34,7 +45,7 @@ class BinanceType extends AbstractGatewayType implements GatewayTypeInterface
                 ],
                 'merchantTradeNo' => $reference,
                 'orderAmount' => (float) $this->expectedAmount($invoice),
-                'currency' => $invoice->currency,
+                'currency' => strtoupper($invoice->currency),
                 'goods' => [
                     'goodsType' => '01',
                     'goodsCategory' => 'D000',

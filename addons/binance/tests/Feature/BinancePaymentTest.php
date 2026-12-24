@@ -184,7 +184,7 @@ class BinancePaymentTest extends TestCase
     public function test_a_new_order_carries_the_reference_amount_and_currency_of_the_invoice(): void
     {
         $this->fakeBinance();
-        $this->invoice->update(['currency' => 'USDT']);
+        $this->invoice->update(['currency' => 'usdt']);
 
         $this->payWithBinance()->assertRedirect('https://pay.example.com/checkout');
 
@@ -219,6 +219,19 @@ class BinancePaymentTest extends TestCase
 
         $this->assertInvoiceStaysUnpaid();
         $this->assertSame($this->reference, $this->invoice->fresh()->external_id);
+    }
+
+    public function test_an_invoice_in_a_currency_binance_does_not_accept_stays_payable_without_an_order(): void
+    {
+        $this->fakeBinance();
+
+        $this->payWithBinance()
+            ->assertRedirect(route('front.invoices.show', $this->invoice))
+            ->assertSessionHas('error', __('binance::lang.currency_not_supported', ['currency' => 'EUR']));
+
+        $this->assertNotSame('binance::lang.currency_not_supported', __('binance::lang.currency_not_supported'));
+        $this->assertInvoiceStaysUnpaid();
+        Http::assertNotSent(fn (Request $request) => str_contains($request->url(), 'binanceapi.com'));
     }
 
     public function test_requests_are_signed_with_the_configured_keys(): void
