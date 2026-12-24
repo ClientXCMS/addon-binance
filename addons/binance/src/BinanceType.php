@@ -149,7 +149,10 @@ class BinanceType extends AbstractGatewayType implements GatewayTypeInterface
 
     private function expectedAmount(Invoice $invoice): string
     {
-        return number_format((float) $invoice->total, 2, '.', '');
+        // Invoice::amountDue() appeared in ClientXCMS 2.18.
+        $amount = method_exists($invoice, 'amountDue') ? $invoice->amountDue() : $invoice->total;
+
+        return number_format((float) $amount, 2, '.', '');
     }
 
     private function normalizeAmount(string $amount): ?string

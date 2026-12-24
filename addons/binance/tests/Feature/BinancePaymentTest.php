@@ -51,6 +51,7 @@ class BinancePaymentTest extends TestCase
     {
         parent::setUp();
         Notification::fake();
+        Http::preventStrayRequests();
         config(['binance.api_key' => 'key-from-config', 'binance.secret_key' => 'secret-from-config']);
         $this->seed(EmailTemplateSeeder::class);
         Gateway::updateOrCreate(['uuid' => 'binance'], ['name' => 'Binance', 'status' => 'active']);
@@ -196,6 +197,32 @@ class BinancePaymentTest extends TestCase
             && $request['merchantTradeNo'] === $reference
             && $request['orderAmount'] === 19.9
             && $request['currency'] === 'USDT');
+    }
+
+    public function test_the_order_of_a_partly_paid_invoice_carries_the_amount_left(): void
+    {
+        $this->fakeBinance();
+        $this->payFiveFromTheBalance('USDT');
+
+        $this->payWithBinance()->assertRedirect('https://pay.example.com/checkout');
+
+        Http::assertSent(fn (Request $request) => str_ends_with($request->url(), '/order') && $request['orderAmount'] === 14.9);
+    }
+
+    public function test_a_paid_order_of_the_amount_left_settles_a_partly_paid_invoice(): void
+    {
+        $this->fakeBinance(['orderAmount' => '14.90']);
+        $this->payFiveFromTheBalance('EUR');
+
+        $this->returnFromBinance()->assertSessionHas('success', __('store.checkout.success'));
+
+        $this->assertSame(Invoice::STATUS_PAID, $this->invoice->fresh()->status);
+        $this->assertEquals(19.9, $this->invoice->fresh()->total);
+    }
+
+    private function payFiveFromTheBalance(string $currency): void
+    {
+        $this->invoice->forceFill(['currency' => $currency, 'balance' => 5, 'issued_at' => now()])->save();
     }
 
     public static function refusedOrders(): array

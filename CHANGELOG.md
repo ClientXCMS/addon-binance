@@ -13,6 +13,7 @@ Le format suit [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/) et le pr
 - Les clés de l'API sont lues dans la configuration de l'extension, alimentée par `BINANCE_API_KEY` et `BINANCE_SECRET_KEY`.
 - Quand Binance Pay ne crée pas la commande, le client revient sur sa facture, toujours payable, avec un message.
 - Une facture dans une monnaie que Binance Pay n'accepte pas comme monnaie de commande (BUSD, USDT et MBOX sont acceptées) reste payable par un autre moyen, et le client en est averti.
+- Après un acompte réglé avec le solde, Binance Pay encaisse le reste à payer de la facture. Il faut ClientXCMS 2.18, une version plus ancienne garde le total.
 
 ### Après la mise à jour
 
