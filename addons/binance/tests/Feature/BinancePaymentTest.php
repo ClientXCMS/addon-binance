@@ -89,6 +89,12 @@ class BinancePaymentTest extends TestCase
             ->get(route('gateways.return', ['invoice' => $this->invoice, 'gateway' => 'binance']));
     }
 
+    private function payWithBinance()
+    {
+        return $this->actingAs($this->customer)
+            ->get(route('front.invoices.pay', ['invoice' => $this->invoice, 'gateway' => 'binance']));
+    }
+
     private function assertInvoiceStaysUnpaid(): void
     {
         $this->assertSame(Invoice::STATUS_PENDING, $this->invoice->fresh()->status);
@@ -178,18 +184,41 @@ class BinancePaymentTest extends TestCase
     public function test_a_new_order_carries_the_reference_amount_and_currency_of_the_invoice(): void
     {
         $this->fakeBinance();
+        $this->invoice->update(['currency' => 'USDT']);
 
-        $this->actingAs($this->customer);
-        $response = Gateway::where('uuid', 'binance')->first()->createPayment($this->invoice, request());
+        $this->payWithBinance()->assertRedirect('https://pay.example.com/checkout');
 
-        $this->assertSame('https://pay.example.com/checkout', $response->getTargetUrl());
         $reference = $this->invoice->fresh()->external_id;
         $this->assertMatchesRegularExpression('/^ctx'.$this->invoice->id.'x[A-Za-z0-9]+$/', $reference);
         $this->assertSame(32, strlen($reference));
         $this->assertNotSame($this->reference, $reference);
-        Http::assertSent(fn (Request $request) => $request['merchantTradeNo'] === $reference
+        Http::assertSent(fn (Request $request) => $request->hasHeader('BinancePay-Signature')
+            && $request['merchantTradeNo'] === $reference
             && $request['orderAmount'] === 19.9
-            && $request['currency'] === 'EUR');
+            && $request['currency'] === 'USDT');
+    }
+
+    public static function refusedOrders(): array
+    {
+        return [
+            'refused in the body' => [200, ['status' => 'FAIL', 'code' => '400202', 'errorMessage' => 'refused']],
+            'refused by the status' => [400, ['status' => 'FAIL', 'code' => '400202', 'errorMessage' => 'refused']],
+            'no checkout address' => [200, ['status' => 'SUCCESS', 'data' => []]],
+        ];
+    }
+
+    #[DataProvider('refusedOrders')]
+    public function test_an_order_that_cannot_be_created_brings_the_customer_back_to_the_payable_invoice(int $status, array $body): void
+    {
+        Http::fake(['bpay.binanceapi.com/*' => Http::response($body, $status), '*' => Http::response('', 500)]);
+        $this->invoice->update(['currency' => 'USDT']);
+
+        $this->payWithBinance()
+            ->assertRedirect(route('front.invoices.show', $this->invoice))
+            ->assertSessionHas('error', __('store.checkout.wrong_payment'));
+
+        $this->assertInvoiceStaysUnpaid();
+        $this->assertSame($this->reference, $this->invoice->fresh()->external_id);
     }
 
     public function test_requests_are_signed_with_the_configured_keys(): void

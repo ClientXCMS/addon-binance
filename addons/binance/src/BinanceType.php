@@ -8,6 +8,7 @@ use App\DTO\Core\Gateway\GatewayUriDTO;
 use App\Helpers\EnvEditor;
 use App\Models\Billing\Gateway;
 use App\Models\Billing\Invoice;
+use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Str;
@@ -45,15 +46,18 @@ class BinanceType extends AbstractGatewayType implements GatewayTypeInterface
                 'cancelUrl' => $dto->cancelUri
             ]);
 
-            if (($body['status'] ?? 'FAIL') === 'SUCCESS') {
+            $checkoutUrl = $body['data']['checkoutUrl'] ?? null;
+
+            if (($body['status'] ?? 'FAIL') === 'SUCCESS' && $checkoutUrl) {
                 $invoice->update(['external_id' => $reference]);
-                return redirect($body['data']['checkoutUrl']);
+                return redirect($checkoutUrl);
             }
+            \Log::error('Binance Pay did not create the order', ['invoice_id' => $invoice->id, 'code' => $body['code'] ?? null]);
         } catch (\Exception $e) {
             \Log::error('Binance Pay Create Error: ' . $e->getMessage());
         }
 
-        return redirect($dto->cancelUri);
+        return $this->backToInvoice($invoice, __('store.checkout.wrong_payment'));
     }
 
     public function image(): string
@@ -70,7 +74,7 @@ class BinanceType extends AbstractGatewayType implements GatewayTypeInterface
         if (!$this->hasMatchingPaidOrder($invoice)) {
             \Log::warning('Binance Pay order does not settle the invoice', ['invoice_id' => $invoice->id]);
 
-            return redirect()->route('front.invoices.show', $invoice)->with('error', __('store.checkout.wrong_payment'));
+            return $this->backToInvoice($invoice, __('store.checkout.wrong_payment'));
         }
 
         $invoice->complete();
@@ -97,6 +101,11 @@ class BinanceType extends AbstractGatewayType implements GatewayTypeInterface
             'api_key' => ['required', 'string'],
             'secret_key' => ['required', 'string'],
         ];
+    }
+
+    private function backToInvoice(Invoice $invoice, string $error): RedirectResponse
+    {
+        return redirect()->route('front.invoices.show', $invoice)->with('error', $error);
     }
 
     private function hasMatchingPaidOrder(Invoice $invoice): bool
