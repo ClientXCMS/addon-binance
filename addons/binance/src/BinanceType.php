@@ -8,6 +8,8 @@ use App\DTO\Core\Gateway\GatewayUriDTO;
 use App\Helpers\EnvEditor;
 use App\Models\Billing\Gateway;
 use App\Models\Billing\Invoice;
+use App\Models\Metadata;
+use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Http;
@@ -18,6 +20,7 @@ class BinanceType extends AbstractGatewayType implements GatewayTypeInterface
     const UUID = 'binance';
     private const API_URL = 'https://bpay.binanceapi.com/binancepay/openapi';
     private const REFERENCE_LENGTH = 32;
+    private const TIMEOUT = 15;
     // Order currencies listed by Create Order v2, which refuses fiat ones.
     private const CURRENCIES = ['BUSD', 'USDT', 'MBOX'];
     // Converted by Create Order v3, which announces the amount to pay in the currency of the order.
@@ -110,16 +113,47 @@ class BinanceType extends AbstractGatewayType implements GatewayTypeInterface
         }
 
         $reference = $request->query('order', $invoice->external_id);
-        if (!is_string($reference) || !$this->hasMatchingPaidOrder($invoice, $reference)) {
+        if (!is_string($reference) || !$this->settle($invoice, $reference)) {
             \Log::warning('Binance Pay order does not settle the invoice', ['invoice_id' => $invoice->id]);
 
             return $this->backToInvoice($invoice, __('store.checkout.wrong_payment'));
         }
 
+        return redirect()->route('front.invoices.show', $invoice)->with('success', __('store.checkout.success'));
+    }
+
+    /** The one way an order settles its invoice, when the customer comes back as when the scheduler reads it. */
+    public function settle(Invoice $invoice, string $reference, int $timeout = self::TIMEOUT): bool
+    {
+        if (!$invoice->canPay() || !$this->hasMatchingPaidOrder($invoice, $reference, $timeout)) {
+            return false;
+        }
         $invoice->update(['external_id' => $reference]);
         $invoice->complete();
 
-        return redirect()->route('front.invoices.show', $invoice)->with('success', __('store.checkout.success'));
+        return true;
+    }
+
+    /** The orders to read again, the one read the longest ago first: their key ends with their reference. */
+    public static function openOrders(int $minutes, int $limit): Collection
+    {
+        return Metadata::select('metadata.*')
+            ->join('invoices', 'invoices.id', '=', 'metadata.model_id')
+            ->where('metadata.model_type', (new Invoice)->getMorphClass())
+            ->where('metadata.key', 'like', str_replace('_', '\\_', self::ANNOUNCED_ORDER) . '%')
+            ->where('metadata.created_at', '>=', now()->subMinutes($minutes))
+            ->where('invoices.status', Invoice::STATUS_PENDING)
+            ->where('invoices.paymethod', self::UUID)
+            ->whereNull('invoices.deleted_at')
+            ->orderBy('metadata.updated_at')
+            ->orderBy('metadata.id')
+            ->limit($limit)
+            ->get();
+    }
+
+    public static function referenceOf(Metadata $order): string
+    {
+        return substr($order->key, strlen(self::ANNOUNCED_ORDER));
     }
 
     public function configForm(array $context = [])
@@ -148,7 +182,7 @@ class BinanceType extends AbstractGatewayType implements GatewayTypeInterface
         return redirect()->route('front.invoices.show', $invoice)->with('error', $error);
     }
 
-    private function hasMatchingPaidOrder(Invoice $invoice, string $reference): bool
+    private function hasMatchingPaidOrder(Invoice $invoice, string $reference, int $timeout): bool
     {
         if (!str_starts_with($reference, $this->referencePrefix($invoice))) {
             return false;
@@ -160,7 +194,7 @@ class BinanceType extends AbstractGatewayType implements GatewayTypeInterface
         }
 
         try {
-            $body = $this->send('/v2/order/query', ['merchantTradeNo' => $reference]);
+            $body = $this->send('/v2/order/query', ['merchantTradeNo' => $reference], $timeout);
         } catch (\Exception $e) {
             \Log::error('Binance Pay Query Error: ' . $e->getMessage());
 
@@ -220,7 +254,7 @@ class BinanceType extends AbstractGatewayType implements GatewayTypeInterface
         return str_contains($amount, '.') ? rtrim(rtrim($amount, '0'), '.') : $amount;
     }
 
-    private function send(string $path, array $payload): array
+    private function send(string $path, array $payload, int $timeout = self::TIMEOUT): array
     {
         $body = json_encode($payload);
         $nonce = Str::random(32);
@@ -231,6 +265,6 @@ class BinanceType extends AbstractGatewayType implements GatewayTypeInterface
             'BinancePay-Nonce' => $nonce,
             'BinancePay-Certificate-SN' => (string) config('binance.api_key'),
             'BinancePay-Signature' => strtoupper(hash_hmac('sha512', "$timestamp\n$nonce\n$body\n", (string) config('binance.secret_key'))),
-        ])->timeout(15)->withBody($body, 'application/json')->post(self::API_URL . $path)->throw()->json() ?? [];
+        ])->timeout($timeout)->withBody($body, 'application/json')->post(self::API_URL . $path)->throw()->json() ?? [];
     }
 }

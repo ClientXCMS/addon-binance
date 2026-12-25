@@ -12,6 +12,7 @@ use Database\Seeders\EmailTemplateSeeder;
 use Illuminate\Foundation\Application;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\Client\Request;
+use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Http;
@@ -371,7 +372,7 @@ class BinancePaymentTest extends TestCase
             unset($_ENV['BINANCE_API_KEY'], $_SERVER['BINANCE_API_KEY'], $_ENV['BINANCE_SECRET_KEY'], $_SERVER['BINANCE_SECRET_KEY']);
         }
 
-        $this->assertSame(['api_key' => 'key-from-env', 'secret_key' => 'secret-from-env'], $config);
+        $this->assertSame(['api_key' => 'key-from-env', 'secret_key' => 'secret-from-env'], Arr::only($config, ['api_key', 'secret_key']));
     }
 
     public function test_the_settings_form_shows_the_configured_keys(): void

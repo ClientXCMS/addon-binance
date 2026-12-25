@@ -8,6 +8,7 @@ Le format suit [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/) et le pr
 
 ### Ajouté
 
+- Un client qui paie puis ferme son navigateur voit sa facture soldée : les commandes ouvertes sont relues toutes les 5 minutes par le planificateur de tâches. Une commande est relue pendant 24 heures après son ouverture, et 20 commandes au plus à chaque passage. Ces deux valeurs se règlent par `BINANCE_ORDERS_MAX_AGE` (en minutes) et `BINANCE_ORDERS_PER_RUN` (100 au plus).
 - Une facture en euros ou en dollars se paie par Binance Pay. Binance convertit le montant et annonce la somme à payer, en USDT ou en USDC selon votre compte marchand. La facture est soldée quand la commande créée pour elle est payée à la somme annoncée, et que son reste à payer n'a pas changé entre-temps.
 
 ### Modifié
