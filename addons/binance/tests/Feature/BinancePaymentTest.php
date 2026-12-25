@@ -67,7 +67,20 @@ class BinancePaymentTest extends TestCase
             'paymethod' => 'binance',
         ]);
         $this->reference = 'ctx'.$this->invoice->id.'xAbCdEf0123456789';
+        $this->announce('19.90');
+    }
+
+    /** The order created for the invoice, as announced: one USDT for one euro. */
+    private function announce(string $amount): void
+    {
         $this->invoice->update(['external_id' => $this->reference]);
+        $this->invoice->attachMetadata('binance_order', json_encode([
+            'reference' => $this->reference,
+            'currency' => 'USDT',
+            'amount' => $amount,
+            'due' => $amount,
+            'due_currency' => 'EUR',
+        ]));
     }
 
     private function fakeBinance(array $order = []): void
@@ -76,7 +89,7 @@ class BinancePaymentTest extends TestCase
             'bpay.binanceapi.com/binancepay/openapi/v2/order/query' => Http::response(['status' => 'SUCCESS', 'code' => '000000', 'data' => array_merge([
                 'merchantTradeNo' => $this->reference,
                 'status' => 'PAID',
-                'currency' => 'EUR',
+                'currency' => 'USDT',
                 'orderAmount' => '19.90',
             ], $order)]),
             'bpay.binanceapi.com/binancepay/openapi/v2/order' => Http::response(['status' => 'SUCCESS', 'data' => ['checkoutUrl' => 'https://pay.example.com/checkout']]),
@@ -148,7 +161,7 @@ class BinancePaymentTest extends TestCase
     public function test_the_reference_of_another_invoice_leaves_it_unpaid(): void
     {
         $this->reference = 'ctx'.$this->invoice->id.'9xAbCdEf0123456789';
-        $this->invoice->update(['external_id' => $this->reference]);
+        $this->announce('19.90');
         $this->fakeBinance();
 
         $this->returnFromBinance()->assertSessionHas('error', __('store.checkout.wrong_payment'));
@@ -213,11 +226,23 @@ class BinancePaymentTest extends TestCase
     {
         $this->fakeBinance(['orderAmount' => '14.90']);
         $this->payFiveFromTheBalance('EUR');
+        $this->announce('14.90');
 
         $this->returnFromBinance()->assertSessionHas('success', __('store.checkout.success'));
 
         $this->assertSame(Invoice::STATUS_PAID, $this->invoice->fresh()->status);
         $this->assertEquals(19.9, $this->invoice->fresh()->total);
+    }
+
+    public function test_an_invoice_in_an_order_currency_is_settled_at_its_own_amount(): void
+    {
+        $this->invoice->update(['currency' => 'USDT', 'total' => 29.9, 'subtotal' => 29.9]);
+        Event::fake([InvoiceCompleted::class]);
+
+        $this->fakeBinance(['orderAmount' => '29.90']);
+        $this->returnFromBinance()->assertSessionHas('success', __('store.checkout.success'));
+
+        $this->assertSame(Invoice::STATUS_PAID, $this->invoice->fresh()->status);
     }
 
     private function payFiveFromTheBalance(string $currency): void
@@ -251,10 +276,14 @@ class BinancePaymentTest extends TestCase
     public function test_an_invoice_in_a_currency_binance_does_not_accept_stays_payable_without_an_order(): void
     {
         $this->fakeBinance();
+        $this->invoice->update(['currency' => 'GBP']);
 
-        $this->payWithBinance()
-            ->assertRedirect(route('front.invoices.show', $this->invoice))
-            ->assertSessionHas('error', __('binance::lang.currency_not_supported', ['currency' => 'EUR']));
+        // From ClientXCMS 2.18 the invoice page no longer reaches a payment method that refuses its currency.
+        $this->payWithBinance()->assertRedirect(route('front.invoices.show', $this->invoice))->assertSessionHas('error');
+        $refusal = Gateway::where('uuid', 'binance')->first()->createPayment($this->invoice->fresh(), request());
+
+        $this->assertSame(route('front.invoices.show', $this->invoice), $refusal->getTargetUrl());
+        $this->assertSame(__('binance::lang.currency_not_supported', ['currency' => 'GBP']), session('error'));
 
         $this->assertNotSame('binance::lang.currency_not_supported', __('binance::lang.currency_not_supported'));
         $this->assertInvoiceStaysUnpaid();

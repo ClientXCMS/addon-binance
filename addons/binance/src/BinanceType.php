@@ -16,17 +16,25 @@ use Illuminate\Support\Str;
 class BinanceType extends AbstractGatewayType implements GatewayTypeInterface
 {
     const UUID = 'binance';
-    private const API_URL = 'https://bpay.binanceapi.com/binancepay/openapi/v2';
+    private const API_URL = 'https://bpay.binanceapi.com/binancepay/openapi';
     private const REFERENCE_LENGTH = 32;
     // Order currencies listed by Create Order v2, which refuses fiat ones.
     private const CURRENCIES = ['BUSD', 'USDT', 'MBOX'];
+    // Converted by Create Order v3, which announces the amount to pay in the currency of the order.
+    private const FIAT_CURRENCIES = ['EUR', 'USD'];
+    private const ANNOUNCED_ORDER = 'binance_order';
     protected string $name = 'Binance';
     protected string $uuid = self::UUID;
     protected string $icon = 'bi bi-wallet2';
 
     public static function acceptsCurrency(?string $currency): bool
     {
-        return in_array(strtoupper((string) $currency), self::CURRENCIES, true);
+        return in_array(strtoupper((string) $currency), [...self::CURRENCIES, ...self::FIAT_CURRENCIES], true);
+    }
+
+    private static function isFiat(string $currency): bool
+    {
+        return in_array(strtoupper($currency), self::FIAT_CURRENCIES, true);
     }
 
     public function createPayment(Invoice $invoice, Gateway $gateway, Request $request, GatewayUriDTO $dto)
@@ -39,27 +47,48 @@ class BinanceType extends AbstractGatewayType implements GatewayTypeInterface
         $reference = $prefix . Str::random(self::REFERENCE_LENGTH - strlen($prefix));
 
         try {
-            $body = $this->send('/order', [
+            $due = $this->expectedAmount($invoice);
+            $currency = strtoupper($invoice->currency);
+            $fiat = self::isFiat($currency);
+            $goods = [
+                'goodsType' => '01',
+                'goodsCategory' => 'D000',
+                'referenceGoodsId' => (string) $invoice->id,
+                'goodsName' => 'Invoice #' . $invoice->id,
+                'goodsDetail' => 'Payment for invoice #' . $invoice->id
+            ];
+            $body = $this->send($fiat ? '/v3/order' : '/v2/order', [
                 'env' => [
                     'terminalType' => 'WEB'
                 ],
                 'merchantTradeNo' => $reference,
-                'orderAmount' => (float) $this->expectedAmount($invoice),
-                'currency' => strtoupper($invoice->currency),
-                'goods' => [
-                    'goodsType' => '01',
-                    'goodsCategory' => 'D000',
-                    'referenceGoodsId' => (string) $invoice->id,
-                    'goodsName' => 'Invoice #' . $invoice->id,
-                    'goodsDetail' => 'Payment for invoice #' . $invoice->id
-                ],
                 'returnUrl' => $dto->returnUri,
                 'cancelUrl' => $dto->cancelUri
-            ]);
+            ] + ($fiat ? [
+                'fiatAmount' => (float) $due,
+                'fiatCurrency' => $currency,
+                'description' => $goods['goodsDetail'],
+                'goodsDetails' => [$goods]
+            ] : [
+                'orderAmount' => (float) $due,
+                'currency' => $currency,
+                'goods' => $goods
+            ]));
 
-            $checkoutUrl = $body['data']['checkoutUrl'] ?? null;
+            $order = $body['data'] ?? [];
+            $checkoutUrl = $order['checkoutUrl'] ?? null;
+            $announced = !$fiat || $this->announces($order, $due, $currency);
 
-            if (($body['status'] ?? 'FAIL') === 'SUCCESS' && $checkoutUrl) {
+            if (($body['status'] ?? 'FAIL') === 'SUCCESS' && $checkoutUrl && $announced) {
+                if ($fiat) {
+                    $invoice->attachMetadata(self::ANNOUNCED_ORDER, json_encode([
+                        'reference' => $reference,
+                        'currency' => (string) $order['currency'],
+                        'amount' => (string) $order['totalFee'],
+                        'due' => $due,
+                        'due_currency' => $currency,
+                    ]));
+                }
                 $invoice->update(['external_id' => $reference]);
                 return redirect($checkoutUrl);
             }
@@ -126,8 +155,13 @@ class BinanceType extends AbstractGatewayType implements GatewayTypeInterface
             return false;
         }
 
+        $expected = $this->expectedOrder($invoice, $reference);
+        if ($expected === null) {
+            return false;
+        }
+
         try {
-            $body = $this->send('/order/query', ['merchantTradeNo' => $reference]);
+            $body = $this->send('/v2/order/query', ['merchantTradeNo' => $reference]);
         } catch (\Exception $e) {
             \Log::error('Binance Pay Query Error: ' . $e->getMessage());
 
@@ -138,8 +172,30 @@ class BinanceType extends AbstractGatewayType implements GatewayTypeInterface
         return ($body['status'] ?? '') === 'SUCCESS'
             && ($order['status'] ?? '') === 'PAID'
             && ($order['merchantTradeNo'] ?? '') === $reference
-            && strcasecmp((string) ($order['currency'] ?? ''), (string) $invoice->currency) === 0
-            && $this->normalizeAmount((string) ($order['orderAmount'] ?? '')) === $this->normalizeAmount($this->expectedAmount($invoice));
+            && strcasecmp((string) ($order['currency'] ?? ''), $expected['currency']) === 0
+            && $this->normalizeAmount((string) ($order['orderAmount'] ?? '')) === $this->normalizeAmount($expected['amount']);
+    }
+
+    private function announces(array $order, string $due, string $currency): bool
+    {
+        return !empty($order['currency'])
+            && $this->normalizeAmount((string) ($order['totalFee'] ?? '')) !== null
+            && ($order['fiatCurrency'] ?? '') === $currency
+            && $this->normalizeAmount((string) ($order['fiatAmount'] ?? '')) === $this->normalizeAmount($due);
+    }
+
+    private function expectedOrder(Invoice $invoice, string $reference): ?array
+    {
+        $due = $this->expectedAmount($invoice);
+        if (!self::isFiat($invoice->currency)) {
+            return ['currency' => $invoice->currency, 'amount' => $due];
+        }
+
+        $announced = (array) json_decode((string) $invoice->getMetadata(self::ANNOUNCED_ORDER), true)
+            + array_fill_keys(['reference', 'currency', 'amount', 'due', 'due_currency'], '');
+        $isForThisInvoice = [$announced['reference'], $announced['due'], $announced['due_currency']] === [$reference, $due, strtoupper($invoice->currency)];
+
+        return $isForThisInvoice && $this->normalizeAmount((string) $announced['amount']) !== null ? $announced : null;
     }
 
     private function referencePrefix(Invoice $invoice): string
