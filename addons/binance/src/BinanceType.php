@@ -186,7 +186,12 @@ class BinanceType extends AbstractGatewayType implements GatewayTypeInterface
     private function expectedOrder(Invoice $invoice, string $reference): ?array
     {
         $due = $this->expectedAmount($invoice);
-        $announced = (array) json_decode((string) $invoice->getMetadata(self::ANNOUNCED_ORDER . $reference), true)
+        $announcement = $invoice->getMetadata(self::ANNOUNCED_ORDER . $reference);
+        // Opened before the orders were announced on their invoice.
+        if ($announcement === null && $reference === $invoice->external_id && !self::isFiat($invoice->currency)) {
+            return ['currency' => $invoice->currency, 'amount' => $due];
+        }
+        $announced = (array) json_decode((string) $announcement, true)
             + array_fill_keys(['currency', 'amount', 'due', 'due_currency'], '');
         $isStillDue = [$announced['due'], $announced['due_currency']] === [$due, strtoupper($invoice->currency)];
 

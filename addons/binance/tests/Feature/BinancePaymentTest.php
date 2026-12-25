@@ -246,6 +246,58 @@ class BinancePaymentTest extends TestCase
         $this->assertSame(Invoice::STATUS_PAID, $this->invoice->fresh()->status);
     }
 
+    public function test_an_order_opened_without_an_announcement_settles_an_invoice_in_its_currency(): void
+    {
+        $this->forgetTheAnnouncement('USDT');
+        Event::fake([InvoiceCompleted::class]);
+        $this->fakeBinance();
+
+        $this->returnFromBinance()->assertSessionHas('success', __('store.checkout.success'));
+
+        $this->assertSame(Invoice::STATUS_PAID, $this->invoice->fresh()->status);
+    }
+
+    public static function ordersWithoutAnAnnouncement(): array
+    {
+        return [
+            'smaller amount' => ['USDT', ['orderAmount' => '19.89']],
+            'other currency' => ['USDT', ['currency' => 'BUSD']],
+            'other reference' => ['USDT', ['merchantTradeNo' => 'ctx999999xAbCdEf0123456789']],
+            'not paid yet' => ['USDT', ['status' => 'INITIAL']],
+            'invoice in euros' => ['EUR', ['currency' => 'EUR']],
+        ];
+    }
+
+    #[DataProvider('ordersWithoutAnAnnouncement')]
+    public function test_an_order_without_an_announcement_that_does_not_match_leaves_the_invoice_unpaid(string $currency, array $order): void
+    {
+        $this->forgetTheAnnouncement($currency);
+        $this->fakeBinance($order);
+
+        $this->returnFromBinance()->assertSessionHas('error', __('store.checkout.wrong_payment'));
+
+        $this->assertInvoiceStaysUnpaid();
+    }
+
+    public function test_an_order_without_an_announcement_is_only_the_one_recorded_on_the_invoice(): void
+    {
+        $this->forgetTheAnnouncement('USDT');
+        $this->reference = 'ctx'.$this->invoice->id.'xZyXwVu9876543210';
+        $this->fakeBinance();
+
+        $this->actingAs($this->customer)
+            ->get(route('gateways.return', ['invoice' => $this->invoice, 'gateway' => 'binance', 'order' => $this->reference]))
+            ->assertSessionHas('error', __('store.checkout.wrong_payment'));
+
+        $this->assertInvoiceStaysUnpaid();
+    }
+
+    private function forgetTheAnnouncement(string $currency): void
+    {
+        $this->invoice->update(['currency' => $currency]);
+        $this->invoice->metadata()->delete();
+    }
+
     private function payFiveFromTheBalance(string $currency): void
     {
         $this->invoice->forceFill(['currency' => $currency, 'balance' => 5, 'issued_at' => now()])->save();
