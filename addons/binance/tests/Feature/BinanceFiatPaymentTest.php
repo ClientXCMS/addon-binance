@@ -30,6 +30,9 @@ class BinanceFiatPaymentTest extends TestCase
 
     private array $paid = [];
 
+    /** The only order paid, when several are opened. */
+    private ?string $paidOrder = null;
+
     public function createApplication(): Application
     {
         $app = parent::createApplication();
@@ -77,7 +80,7 @@ class BinanceFiatPaymentTest extends TestCase
             ]]),
             'bpay.binanceapi.com/binancepay/openapi/v2/order/query' => fn (Request $request) => Http::response(['status' => 'SUCCESS', 'code' => '000000', 'data' => $this->paid + [
                 'merchantTradeNo' => $request['merchantTradeNo'],
-                'status' => 'PAID',
+                'status' => in_array($this->paidOrder, [null, $request['merchantTradeNo']], true) ? 'PAID' : 'INITIAL',
                 'currency' => 'USDT',
                 'orderAmount' => '23.17377391',
             ]]),
@@ -158,11 +161,74 @@ class BinanceFiatPaymentTest extends TestCase
 
         $this->assertReturnIsRefused();
         $invoice = $this->invoice->fresh();
-        $invoice->attachMetadata('binance_order', json_encode(['reference' => $invoice->external_id, 'due' => '19.90', 'due_currency' => 'EUR']));
+        $invoice->attachMetadata('binance_order_'.$invoice->external_id, json_encode(['due' => '19.90', 'due_currency' => 'EUR']));
         $this->paid = ['currency' => '', 'orderAmount' => ''];
         $this->assertReturnIsRefused();
         $invoice->metadata()->delete();
         $this->assertReturnIsRefused();
+    }
+
+    public static function openedOrders(): array
+    {
+        return ['the first' => [0], 'the second' => [1], 'the last' => [2]];
+    }
+
+    #[DataProvider('openedOrders')]
+    public function test_each_order_opened_for_an_invoice_settles_it(int $paid): void
+    {
+        $orders = [$this->openedOrder('21.10000001'), $this->openedOrder('22.20000002'), $this->openedOrder('23.30000003')];
+        $this->paidOrder = $orders[$paid]['merchantTradeNo'];
+        $this->paid = ['orderAmount' => ['21.10000001', '22.20000002', '23.30000003'][$paid]];
+
+        $this->get($orders[$paid]['returnUrl'])->assertSessionHas('success', __('store.checkout.success'));
+
+        $this->assertSame(Invoice::STATUS_PAID, $this->invoice->fresh()->status);
+        $this->assertSame($this->paidOrder, $this->invoice->fresh()->external_id);
+    }
+
+    public function test_an_order_is_settled_at_the_amount_announced_for_it(): void
+    {
+        $first = $this->openedOrder('21.10000001');
+        $this->openedOrder('22.20000002');
+        $this->paidOrder = $first['merchantTradeNo'];
+        $this->paid = ['orderAmount' => '22.20000002'];
+
+        $this->get($first['returnUrl'])->assertSessionHas('error', __('store.checkout.wrong_payment'));
+
+        $this->assertInvoiceStaysUnpaid();
+    }
+
+    public function test_the_return_address_of_an_order_suits_binance_pay(): void
+    {
+        $address = $this->openedOrder('21.10000001')['returnUrl'];
+
+        parse_str((string) parse_url($address, PHP_URL_QUERY), $parameters);
+        $this->assertCount(1, $parameters);
+        $this->assertLessThanOrEqual(256, strlen($address));
+    }
+
+    public function test_a_return_for_an_order_that_was_not_opened_for_the_invoice_leaves_it_unpaid(): void
+    {
+        $mine = $this->invoice;
+        $this->invoice = Invoice::factory()->create($mine->only(['customer_id', 'status', 'currency', 'subtotal', 'tax', 'total', 'paymethod']));
+        $other = $this->openedOrder('21.10000001')['merchantTradeNo'];
+        $this->invoice = $mine;
+        $this->openedOrder('21.10000001');
+        $this->paid = ['orderAmount' => '21.10000001'];
+
+        foreach ([$other, 'ctx'.$mine->id.'xAbCdEf0123456789', [$other]] as $order) {
+            $this->get(route('gateways.return', ['invoice' => $mine, 'gateway' => 'binance', 'order' => $order]))
+                ->assertSessionHas('error', __('store.checkout.wrong_payment'));
+            $this->assertInvoiceStaysUnpaid();
+        }
+    }
+
+    private function openedOrder(string $announced): array
+    {
+        $this->created = ['totalFee' => $announced];
+        $this->payWithBinance()->assertRedirect('https://pay.example.com/checkout');
+
+        return Http::recorded(fn (Request $request) => str_ends_with($request->url(), '/v3/order'))->last()[0]->data();
     }
 
     public static function announcementsThatDoNotMatch(): array
@@ -187,7 +253,7 @@ class BinanceFiatPaymentTest extends TestCase
 
         $this->assertInvoiceStaysUnpaid();
         $this->assertSame($this->invoice->external_id, $this->invoice->fresh()->external_id);
-        $this->assertNull($this->invoice->fresh()->getMetadata('binance_order'));
+        $this->assertSame(0, $this->invoice->metadata()->where('key', 'like', 'binance_order%')->count());
     }
 
     public function test_binance_pay_is_offered_for_the_currencies_it_takes(): void

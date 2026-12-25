@@ -74,8 +74,7 @@ class BinancePaymentTest extends TestCase
     private function announce(string $amount): void
     {
         $this->invoice->update(['external_id' => $this->reference]);
-        $this->invoice->attachMetadata('binance_order', json_encode([
-            'reference' => $this->reference,
+        $this->invoice->attachMetadata('binance_order_'.$this->reference, json_encode([
             'currency' => 'USDT',
             'amount' => $amount,
             'due' => $amount,
@@ -86,7 +85,7 @@ class BinancePaymentTest extends TestCase
     private function fakeBinance(array $order = []): void
     {
         Http::fake([
-            'bpay.binanceapi.com/binancepay/openapi/v2/order/query' => Http::response(['status' => 'SUCCESS', 'code' => '000000', 'data' => array_merge([
+            'bpay.binanceapi.com/binancepay/openapi/v2/order/query' => fn () => Http::response(['status' => 'SUCCESS', 'code' => '000000', 'data' => array_merge([
                 'merchantTradeNo' => $this->reference,
                 'status' => 'PAID',
                 'currency' => 'USDT',
@@ -238,8 +237,10 @@ class BinancePaymentTest extends TestCase
     {
         $this->invoice->update(['currency' => 'USDT', 'total' => 29.9, 'subtotal' => 29.9]);
         Event::fake([InvoiceCompleted::class]);
-
         $this->fakeBinance(['orderAmount' => '29.90']);
+        $this->payWithBinance()->assertRedirect('https://pay.example.com/checkout');
+        $this->reference = $this->invoice->fresh()->external_id;
+
         $this->returnFromBinance()->assertSessionHas('success', __('store.checkout.success'));
 
         $this->assertSame(Invoice::STATUS_PAID, $this->invoice->fresh()->status);

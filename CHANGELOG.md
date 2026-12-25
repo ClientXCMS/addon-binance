@@ -12,6 +12,7 @@ Le format suit [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/) et le pr
 
 ### Modifié
 
+- Un client qui ouvre plusieurs paiements pour une facture peut régler celui qu'il veut : chaque commande ouverte est reconnue à son retour, à la somme annoncée pour elle.
 - Une facture est soldée quand la commande payée porte sa référence, son montant exact et sa devise.
 - La référence d'une commande tient en 32 lettres et chiffres, le format attendu par Binance Pay.
 - Les clés de l'API sont lues dans la configuration de l'extension, alimentée par `BINANCE_API_KEY` et `BINANCE_SECRET_KEY`.

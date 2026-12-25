@@ -22,7 +22,8 @@ class BinanceType extends AbstractGatewayType implements GatewayTypeInterface
     private const CURRENCIES = ['BUSD', 'USDT', 'MBOX'];
     // Converted by Create Order v3, which announces the amount to pay in the currency of the order.
     private const FIAT_CURRENCIES = ['EUR', 'USD'];
-    private const ANNOUNCED_ORDER = 'binance_order';
+    // One per order opened, followed by its reference: a customer may pay any of them.
+    private const ANNOUNCED_ORDER = 'binance_order_';
     protected string $name = 'Binance';
     protected string $uuid = self::UUID;
     protected string $icon = 'bi bi-wallet2';
@@ -62,7 +63,7 @@ class BinanceType extends AbstractGatewayType implements GatewayTypeInterface
                     'terminalType' => 'WEB'
                 ],
                 'merchantTradeNo' => $reference,
-                'returnUrl' => $dto->returnUri,
+                'returnUrl' => $dto->returnUri . '?order=' . $reference,
                 'cancelUrl' => $dto->cancelUri
             ] + ($fiat ? [
                 'fiatAmount' => (float) $due,
@@ -80,15 +81,12 @@ class BinanceType extends AbstractGatewayType implements GatewayTypeInterface
             $announced = !$fiat || $this->announces($order, $due, $currency);
 
             if (($body['status'] ?? 'FAIL') === 'SUCCESS' && $checkoutUrl && $announced) {
-                if ($fiat) {
-                    $invoice->attachMetadata(self::ANNOUNCED_ORDER, json_encode([
-                        'reference' => $reference,
-                        'currency' => (string) $order['currency'],
-                        'amount' => (string) $order['totalFee'],
-                        'due' => $due,
-                        'due_currency' => $currency,
-                    ]));
-                }
+                $invoice->attachMetadata(self::ANNOUNCED_ORDER . $reference, json_encode([
+                    'currency' => $fiat ? (string) $order['currency'] : $currency,
+                    'amount' => $fiat ? (string) $order['totalFee'] : $due,
+                    'due' => $due,
+                    'due_currency' => $currency,
+                ]));
                 $invoice->update(['external_id' => $reference]);
                 return redirect($checkoutUrl);
             }
@@ -111,12 +109,14 @@ class BinanceType extends AbstractGatewayType implements GatewayTypeInterface
             return redirect()->route('front.invoices.show', $invoice);
         }
 
-        if (!$this->hasMatchingPaidOrder($invoice)) {
+        $reference = $request->query('order', $invoice->external_id);
+        if (!is_string($reference) || !$this->hasMatchingPaidOrder($invoice, $reference)) {
             \Log::warning('Binance Pay order does not settle the invoice', ['invoice_id' => $invoice->id]);
 
             return $this->backToInvoice($invoice, __('store.checkout.wrong_payment'));
         }
 
+        $invoice->update(['external_id' => $reference]);
         $invoice->complete();
 
         return redirect()->route('front.invoices.show', $invoice)->with('success', __('store.checkout.success'));
@@ -148,9 +148,8 @@ class BinanceType extends AbstractGatewayType implements GatewayTypeInterface
         return redirect()->route('front.invoices.show', $invoice)->with('error', $error);
     }
 
-    private function hasMatchingPaidOrder(Invoice $invoice): bool
+    private function hasMatchingPaidOrder(Invoice $invoice, string $reference): bool
     {
-        $reference = (string) $invoice->external_id;
         if (!str_starts_with($reference, $this->referencePrefix($invoice))) {
             return false;
         }
@@ -187,15 +186,11 @@ class BinanceType extends AbstractGatewayType implements GatewayTypeInterface
     private function expectedOrder(Invoice $invoice, string $reference): ?array
     {
         $due = $this->expectedAmount($invoice);
-        if (!self::isFiat($invoice->currency)) {
-            return ['currency' => $invoice->currency, 'amount' => $due];
-        }
+        $announced = (array) json_decode((string) $invoice->getMetadata(self::ANNOUNCED_ORDER . $reference), true)
+            + array_fill_keys(['currency', 'amount', 'due', 'due_currency'], '');
+        $isStillDue = [$announced['due'], $announced['due_currency']] === [$due, strtoupper($invoice->currency)];
 
-        $announced = (array) json_decode((string) $invoice->getMetadata(self::ANNOUNCED_ORDER), true)
-            + array_fill_keys(['reference', 'currency', 'amount', 'due', 'due_currency'], '');
-        $isForThisInvoice = [$announced['reference'], $announced['due'], $announced['due_currency']] === [$reference, $due, strtoupper($invoice->currency)];
-
-        return $isForThisInvoice && $this->normalizeAmount((string) $announced['amount']) !== null ? $announced : null;
+        return $isStillDue && $this->normalizeAmount((string) $announced['amount']) !== null ? $announced : null;
     }
 
     private function referencePrefix(Invoice $invoice): string
